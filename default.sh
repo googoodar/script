@@ -1,354 +1,146 @@
-#!/usr/bin/env bash
-set -Eeuo pipefail
+#!/bin/bash
 
 # ==================================================
-
-# Debian / Ubuntu VPS 初始化脚本
-
-# 功能：
-
-# - 修改 SSH 默认 22 端口，默认新端口 45678
-
-# - 设置时区 Asia/Shanghai
-
-# - 更新系统
-
-# - 安装 curl, wget, ufw, fail2ban
-
-# - 开启 BBR
-
-# - 写入 SSH 公钥
-
-# - 禁用密码登录
-
-# - 启动 UFW，放行 SSH / 80 / 443
-
-# - 启动 Fail2Ban SSH 防爆破
-
+# Debian 12 终极初始化脚本 (GitHub 直装版)
+# 功能：时区/BBR/改端口/写入密钥/强禁密码/Fail2Ban/防火墙
 # ==================================================
 
+# 您的公钥
 MY_SSH_KEY="ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDL/1jPyO2541/jQke/iO0CfGHjToPWxsmOIIWse3ExROv5ijRyux9RWncVvgp7vsYiUJ/qBNarUdzDuWGkIX+lXNvC/h6JSvkxYsP5ipC4maf64P3UMRpcWSBfCDNEq3LuL9gnRNhV9lFDyWRcG2TdzHFXtYSf1+jmKgvCR0X+WreH2ruTMez1ac59qDFQ+s65QfqkRza6/vkBAlNprZzTrkByS5vkS2EqN7IZccKsx2f+LJqxJmuBGLT9ed1wBGNcBiybBW/61hiNhF6M6v5DnyG3WtNxxID2DAOlWk0ujdYEMm3Dp4bkm0hq3waV/SEBrGWDtTl3rnETWSiiFZTx ssh-key-2025-08-17"
 
-DEFAULT_SSH_PORT="45678"
-
+# 颜色定义
 GREEN='\033[0;32m'
 YELLOW='\033[1;33m'
 RED='\033[0;31m'
 NC='\033[0m'
 
-export DEBIAN_FRONTEND=noninteractive
-export NEEDRESTART_MODE=a
-
-info() {
-echo -e "${GREEN}$1${NC}"
-}
-
-warn() {
-echo -e "${YELLOW}$1${NC}"
-}
-
-die() {
-echo -e "${RED}错误：$1${NC}"
-exit 1
-}
-
-if [ "${EUID}" -ne 0 ]; then
-die "请使用 root 权限运行此脚本。"
+if [ "$EUID" -ne 0 ]; then
+  echo -e "${RED}错误：请使用 root 权限运行！${NC}"
+  exit 1
 fi
-
-if [ ! -f /etc/os-release ]; then
-die "无法识别系统。"
-fi
-
-. /etc/os-release
-
-case "${ID}" in
-debian|ubuntu)
-;;
-*)
-die "当前系统为 ${PRETTY_NAME:-unknown}，此脚本仅建议用于 Debian / Ubuntu。"
-;;
-esac
 
 clear
-info "=== 开始 VPS 系统初始化：${PRETTY_NAME} ==="
+echo -e "${GREEN}=== 开始 Debian 12 系统初始化 ===${NC}"
 
 # --------------------------------------------------
-
-# 1. 输入 SSH 新端口
-
+# 1. 交互式设置 SSH 端口
 # --------------------------------------------------
-
 while true; do
-warn "为了安全，建议修改默认 22 端口。"
-read -rp "请输入新的 SSH 端口号，留空默认 ${DEFAULT_SSH_PORT}: " SSH_PORT
-SSH_PORT="${SSH_PORT:-$DEFAULT_SSH_PORT}"
-
-```
-if [[ "$SSH_PORT" =~ ^[0-9]+$ ]] \
-    && [ "$SSH_PORT" -ge 1024 ] \
-    && [ "$SSH_PORT" -le 65535 ] \
-    && [ "$SSH_PORT" -ne 22 ] \
-    && [ "$SSH_PORT" -ne 80 ] \
-    && [ "$SSH_PORT" -ne 443 ]; then
-    info "-> SSH 新端口：${SSH_PORT}"
-    break
-else
-    warn "请输入 1024-65535 之间的有效端口，且不能是 22、80、443。"
-fi
-```
-
+    echo -e "${YELLOW}为了安全，建议修改默认的 22 端口${NC}"
+    read -p "请输入新的 SSH 端口号 (留空则默认为 45678): " SSH_PORT
+    SSH_PORT=${SSH_PORT:-45678}
+    
+    if [[ "$SSH_PORT" =~ ^[0-9]+$ ]] && [ "$SSH_PORT" -ge 22 ] && [ "$SSH_PORT" -le 65535 ]; then
+        echo -e "${GREEN}-> 目标 SSH 端口: $SSH_PORT${NC}"
+        break
+    else
+        echo -e "${RED}输入错误，请输入有效数字。${NC}"
+    fi
 done
 
 # --------------------------------------------------
-
-# 2. 更新系统并安装基础软件
-
+# 2. 写入 SSH 公钥
 # --------------------------------------------------
-
-warn "[1/7] 更新系统并安装基础软件..."
-
-apt-get update
-apt-get -y full-upgrade
-apt-get install -y 
-curl 
-wget 
-ufw 
-fail2ban 
-openssh-server 
-ca-certificates 
-tzdata
-
-# --------------------------------------------------
-
-# 3. 设置时区
-
-# --------------------------------------------------
-
-warn "[2/7] 设置时区为 Asia/Shanghai..."
-
-if command -v timedatectl >/dev/null 2>&1; then
-timedatectl set-timezone Asia/Shanghai
-else
-ln -sf /usr/share/zoneinfo/Asia/Shanghai /etc/localtime
-echo "Asia/Shanghai" > /etc/timezone
-dpkg-reconfigure -f noninteractive tzdata >/dev/null 2>&1 || true
-fi
-
-# --------------------------------------------------
-
-# 4. 写入 SSH 公钥
-
-# --------------------------------------------------
-
-warn "[3/7] 写入 SSH 公钥..."
-
-install -d -m 700 /root/.ssh
-touch /root/.ssh/authorized_keys
+echo -e "${YELLOW}[2/7] 配置 SSH 密钥...${NC}"
+mkdir -p /root/.ssh
+chmod 700 /root/.ssh
+echo "$MY_SSH_KEY" > /root/.ssh/authorized_keys
 chmod 600 /root/.ssh/authorized_keys
-chown -R root:root /root/.ssh
 
-if ! grep -qxF "$MY_SSH_KEY" /root/.ssh/authorized_keys; then
-echo "$MY_SSH_KEY" >> /root/.ssh/authorized_keys
-fi
-
-grep -q "ssh-key-2025-08-17" /root/.ssh/authorized_keys || die "SSH 公钥写入失败。"
-
-info "SSH 公钥写入成功。"
-
-# --------------------------------------------------
-
-# 5. 开启 BBR
-
-# --------------------------------------------------
-
-warn "[4/7] 开启 TCP BBR..."
-
-modprobe tcp_bbr 2>/dev/null || true
-
-cat > /etc/sysctl.d/99-vps-bbr.conf <<EOF
-net.core.default_qdisc = fq
-net.ipv4.tcp_congestion_control = bbr
-EOF
-
-sysctl --system >/dev/null 2>&1 || true
-
-CURRENT_CC="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)"
-
-if [ "$CURRENT_CC" = "bbr" ]; then
-info "BBR 已开启。"
+if grep -q "ssh-key-2025-08-17" /root/.ssh/authorized_keys; then
+    echo -e "${GREEN}公钥写入成功。${NC}"
 else
-warn "BBR 未确认开启，可能是当前内核不支持或需要重启后生效。"
+    echo -e "${RED}公钥写入失败，脚本停止。${NC}"
+    exit 1
 fi
 
 # --------------------------------------------------
-
-# 6. 配置 SSH：改端口 + 禁用密码登录
+# 3. 更新系统 & 安装软件
+# --------------------------------------------------
+echo -e "${YELLOW}[3/7] 更新系统 & 安装 curl, wget, ufw, fail2ban...${NC}"
+timedatectl set-timezone Asia/Shanghai
+apt update && apt upgrade -y
+apt install -y curl wget ufw fail2ban
 
 # --------------------------------------------------
-
-warn "[5/7] 修改 SSH 配置..."
-
-BACKUP_DIR="/root/vps-init-backup-$(date +%Y%m%d%H%M%S)"
-mkdir -p "$BACKUP_DIR"
-
-cp -a /etc/ssh/sshd_config "$BACKUP_DIR/sshd_config"
-
-if [ -d /etc/ssh/sshd_config.d ]; then
-cp -a /etc/ssh/sshd_config.d "$BACKUP_DIR/sshd_config.d"
-fi
-
-restore_ssh_config() {
-warn "正在恢复 SSH 配置备份..."
-cp -a "$BACKUP_DIR/sshd_config" /etc/ssh/sshd_config
-if [ -d "$BACKUP_DIR/sshd_config.d" ]; then
-rm -rf /etc/ssh/sshd_config.d
-cp -a "$BACKUP_DIR/sshd_config.d" /etc/ssh/sshd_config.d
-fi
-}
-
-SSH_CONFIG_FILES="/etc/ssh/sshd_config"
-
-if [ -d /etc/ssh/sshd_config.d ]; then
-for file in /etc/ssh/sshd_config.d/*.conf; do
-[ -f "$file" ] && SSH_CONFIG_FILES="$SSH_CONFIG_FILES $file"
-done
-fi
-
-for file in $SSH_CONFIG_FILES; do
-sed -i '/^# BEGIN VPS_INIT_MANAGED$/,/^# END VPS_INIT_MANAGED$/d' "$file"
-
-```
-sed -i -E 's/^[[:space:]]*(Port)[[:space:]]+/# VPS_INIT disabled: &/I' "$file"
-sed -i -E 's/^[[:space:]]*(PubkeyAuthentication)[[:space:]]+/# VPS_INIT disabled: &/I' "$file"
-sed -i -E 's/^[[:space:]]*(PasswordAuthentication)[[:space:]]+/# VPS_INIT disabled: &/I' "$file"
-sed -i -E 's/^[[:space:]]*(KbdInteractiveAuthentication)[[:space:]]+/# VPS_INIT disabled: &/I' "$file"
-sed -i -E 's/^[[:space:]]*(ChallengeResponseAuthentication)[[:space:]]+/# VPS_INIT disabled: &/I' "$file"
-sed -i -E 's/^[[:space:]]*(PermitEmptyPasswords)[[:space:]]+/# VPS_INIT disabled: &/I' "$file"
-sed -i -E 's/^[[:space:]]*(PermitRootLogin)[[:space:]]+/# VPS_INIT disabled: &/I' "$file"
-sed -i -E 's/^[[:space:]]*(AuthenticationMethods)[[:space:]]+/# VPS_INIT disabled: &/I' "$file"
-```
-
-done
-
-cat >> /etc/ssh/sshd_config <<EOF
-
-# BEGIN VPS_INIT_MANAGED
-
-Port ${SSH_PORT}
-PubkeyAuthentication yes
-PasswordAuthentication no
-KbdInteractiveAuthentication no
-ChallengeResponseAuthentication no
-PermitEmptyPasswords no
-PermitRootLogin prohibit-password
-AuthenticationMethods publickey
-
-# END VPS_INIT_MANAGED
-
-EOF
-
-SSHD_BIN="$(command -v sshd || true)"
-SSHD_BIN="${SSHD_BIN:-/usr/sbin/sshd}"
-
-if ! "$SSHD_BIN" -t; then
-restore_ssh_config
-die "SSH 配置校验失败，已恢复原配置。"
-fi
+# 4. 开启 BBR 加速
+# --------------------------------------------------
+echo -e "${YELLOW}[4/7] 开启 TCP BBR...${NC}"
+sed -i '/net.core.default_qdisc/d' /etc/sysctl.conf
+sed -i '/net.ipv4.tcp_congestion_control/d' /etc/sysctl.conf
+echo "net.core.default_qdisc=fq" >> /etc/sysctl.conf
+echo "net.ipv4.tcp_congestion_control=bbr" >> /etc/sysctl.conf
+sysctl -p > /dev/null 2>&1
 
 # --------------------------------------------------
+# 5. 核心：修改 SSH 配置 (端口 + 强禁密码)
+# --------------------------------------------------
+echo -e "${YELLOW}[5/7] 修改 SSH 配置...${NC}"
+cp /etc/ssh/sshd_config /etc/ssh/sshd_config.bak
 
-# 7. 配置 UFW 防火墙
+# 5.1 处理 sshd_config.d 目录下的干扰文件
+if [ -d "/etc/ssh/sshd_config.d" ]; then
+    sed -i 's/PasswordAuthentication yes/PasswordAuthentication no/g' /etc/ssh/sshd_config.d/*.conf 2>/dev/null
+    sed -i 's/ChallengeResponseAuthentication yes/ChallengeResponseAuthentication no/g' /etc/ssh/sshd_config.d/*.conf 2>/dev/null
+fi
+
+# 5.2 修改主配置文件
+if grep -q "^#\?Port" /etc/ssh/sshd_config; then
+    sed -i -E "s/^#?Port [0-9]+/Port $SSH_PORT/" /etc/ssh/sshd_config
+else
+    echo "Port $SSH_PORT" >> /etc/ssh/sshd_config
+fi
+
+sed -i -E "s/^#?PubkeyAuthentication.*/PubkeyAuthentication yes/" /etc/ssh/sshd_config
+sed -i -E "s/^#?PasswordAuthentication.*/PasswordAuthentication no/" /etc/ssh/sshd_config
+sed -i -E "s/^#?ChallengeResponseAuthentication.*/ChallengeResponseAuthentication no/" /etc/ssh/sshd_config
+sed -i -E "s/^#?KbdInteractiveAuthentication.*/KbdInteractiveAuthentication no/" /etc/ssh/sshd_config
 
 # --------------------------------------------------
-
-warn "[6/7] 配置 UFW 防火墙..."
-
-ufw --force reset >/dev/null
+# 6. 配置防火墙 (UFW)
+# --------------------------------------------------
+echo -e "${YELLOW}[6/7] 配置防火墙 (放行 SSH, 80, 443)...${NC}"
+echo "y" | ufw reset > /dev/null
 ufw default deny incoming
 ufw default allow outgoing
-
-ufw allow "${SSH_PORT}/tcp" comment "SSH"
-ufw allow 80/tcp comment "HTTP"
-ufw allow 443/tcp comment "HTTPS"
-
-ufw --force enable
+ufw allow $SSH_PORT/tcp comment 'SSH Port'
+ufw allow 80/tcp comment 'HTTP'
+ufw allow 443/tcp comment 'HTTPS'
+echo "y" | ufw enable > /dev/null
 
 # --------------------------------------------------
-
-# 8. 配置 Fail2Ban
-
+# 7. 配置 Fail2Ban 并重启
 # --------------------------------------------------
-
-warn "[7/7] 配置 Fail2Ban SSH 防爆破..."
-
-mkdir -p /etc/fail2ban/jail.d
-
-cat > /etc/fail2ban/jail.d/sshd.local <<EOF
+echo -e "${YELLOW}[7/7] 配置 Fail2Ban 并重启服务...${NC}"
+cat > /etc/fail2ban/jail.local <<FAIL
 [DEFAULT]
 ignoreip = 127.0.0.1/8 ::1
-bantime = 3600
-findtime = 600
+bantime  = 3600
+findtime  = 600
 maxretry = 5
 
 [sshd]
 enabled = true
-port = ${SSH_PORT}
-filter = sshd
+port    = $SSH_PORT
+filter  = sshd
+logpath = /var/log/auth.log
 backend = systemd
-EOF
+FAIL
 
-fail2ban-client -t >/dev/null
-
-# --------------------------------------------------
-
-# 9. 启动 / 重启服务
-
-# --------------------------------------------------
-
-SSH_SERVICE=""
-
-if systemctl list-unit-files | grep -q '^ssh.service'; then
-SSH_SERVICE="ssh"
-elif systemctl list-unit-files | grep -q '^sshd.service'; then
-SSH_SERVICE="sshd"
-fi
-
-if [ -n "$SSH_SERVICE" ]; then
-systemctl enable "$SSH_SERVICE" >/dev/null 2>&1 || true
-systemctl restart "$SSH_SERVICE"
-else
-service ssh restart || service sshd restart
-fi
-
-systemctl enable fail2ban >/dev/null 2>&1 || true
+systemctl restart ssh
 systemctl restart fail2ban
-
-apt-get -y autoremove >/dev/null 2>&1 || true
-
-# --------------------------------------------------
-
-# 10. 完成总结
+apt autoremove -y > /dev/null 2>&1
 
 # --------------------------------------------------
-
-echo
-info "=== VPS 初始化配置完成 ==="
-echo -e "系统：${YELLOW}${PRETTY_NAME}${NC}"
-echo -e "时区：${YELLOW}Asia/Shanghai${NC}"
-echo -e "SSH 端口：${YELLOW}${SSH_PORT}${NC}"
-echo -e "SSH 登录：${YELLOW}仅允许公钥登录，已禁用密码登录${NC}"
-echo -e "UFW 放行端口：${YELLOW}${SSH_PORT}, 80, 443${NC}"
-echo -e "Fail2Ban：${YELLOW}已启用 SSH 防爆破保护${NC}"
-echo -e "SSH 配置备份目录：${YELLOW}${BACKUP_DIR}${NC}"
-
-if [ -f /var/run/reboot-required ]; then
-warn "检测到系统更新后建议重启 VPS。"
-fi
-
-echo
-warn "重要：不要立即关闭当前 SSH 窗口。"
-warn "请先打开一个新的终端测试："
-echo -e "${GREEN}ssh -p ${SSH_PORT} root@你的服务器IP${NC}"
-echo
-info "确认新端口可以登录后，再关闭旧窗口。"
+# 8. 运行完毕总结
+# --------------------------------------------------
+echo -e "\n${GREEN}=== 系统初始化配置完成 ===${NC}"
+echo -e "已成功执行以下操作："
+echo -e " - 设置时区为 Asia/Shanghai 并更新系统"
+echo -e " - 安装基础软件 (curl, wget, ufw, fail2ban)"
+echo -e " - 开启内核 TCP BBR 网络加速"
+echo -e " - 写入 SSH 公钥并彻底禁用密码登录"
+echo -e " - 修改 SSH 端口为: ${YELLOW}$SSH_PORT${NC}"
+echo -e " - 启动 UFW 防火墙并放行端口: ${YELLOW}$SSH_PORT, 80, 443${NC}"
+echo -e " - 启动 Fail2Ban SSH 防爆破保护"
+echo -e "${GREEN}==========================${NC}\n"
