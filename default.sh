@@ -4,9 +4,10 @@ IFS=$'\n\t'
 
 # Debian 12 VPS initialization script.
 # Usage examples:
-#   sudo bash debian12-vps-init-optimized.sh
-#   sudo bash debian12-vps-init-optimized.sh --port 45678 --timezone Asia/Shanghai
-#   sudo SSH_PORT=45678 MY_SSH_KEY='ssh-ed25519 ...' bash debian12-vps-init-optimized.sh
+#   sudo bash default.sh
+#   sudo bash default.sh --port 45678 --timezone Asia/Shanghai
+#   sudo SSH_PORT=45678 MY_SSH_KEY='ssh-ed25519 ...' bash default.sh
+#   sudo bash default.sh --swap 2G --no-fail2ban
 
 DEFAULT_SSH_PORT=45678
 SSH_PORT="${SSH_PORT:-}"
@@ -14,8 +15,14 @@ TIMEZONE="${TIMEZONE:-Asia/Shanghai}"
 DO_UPGRADE="${DO_UPGRADE:-1}"
 RESET_UFW="${RESET_UFW:-0}"
 ENABLE_AUTO_UPDATES="${ENABLE_AUTO_UPDATES:-1}"
+ENABLE_FAIL2BAN="${ENABLE_FAIL2BAN:-1}"
+SWAP_SIZE="${SWAP_SIZE:-auto}"
+JOURNAL_MAX_USE="${JOURNAL_MAX_USE:-100M}"
 
 MY_SSH_KEY="${MY_SSH_KEY:-ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQDL/1jPyO2541/jQke/iO0CfGHjToPWxsmOIIWse3ExROv5ijRyux9RWncVvgp7vsYiUJ/qBNarUdzDuWGkIX+lXNvC/h6JSvkxYsP5ipC4maf64P3UMRpcWSBfCDNEq3LuL9gnRNhV9lFDyWRcG2TdzHFXtYSf1+jmKgvCR0X+WreH2ruTMez1ac59qDFQ+s65QfqkRza6/vkBAlNprZzTrkByS5vkS2EqN7IZccKsx2f+LJqxJmuBGLT9ed1wBGNcBiybBW/61hiNhF6M6v5DnyG3WtNxxID2DAOlWk0ujdYEMm3Dp4bkm0hq3waV/SEBrGWDtTl3rnETWSiiFZTx ssh-key-2025-08-17}"
+
+SWAP_SUMMARY="skipped"
+JOURNAL_SUMMARY="skipped"
 
 if [[ -t 1 ]]; then
   GREEN=$'\033[0;32m'
@@ -37,19 +44,24 @@ die() { echo "${RED}ERROR:${NC} $*" >&2; exit 1; }
 
 usage() {
   cat <<'EOF'
-Usage: sudo bash debian12-vps-init-optimized.sh [options]
+Usage: sudo bash default.sh [options]
 
 Options:
-  --port PORT          SSH port to configure. Default: 45678
-  --timezone TZ        Time zone. Default: Asia/Shanghai
-  --key PUBLIC_KEY     SSH public key to add for root login.
-  --no-upgrade         Run apt update and package install only, without apt upgrade.
-  --no-auto-updates    Do not enable unattended security upgrades.
-  --reset-ufw          Reset existing UFW rules before adding SSH/HTTP/HTTPS rules.
-  -h, --help           Show this help.
+  --port PORT              SSH port to configure. Default: 45678
+  --timezone TZ            Time zone. Default: Asia/Shanghai
+  --key PUBLIC_KEY         SSH public key to add for root login.
+  --swap SIZE              Swap file size: auto, 512M, 1G, 2G, or 0/off. Default: auto
+  --no-swap                Disable swap file creation.
+  --journal-max-size SIZE  Max systemd-journald disk usage (e.g. 100M, or 0/off). Default: 100M
+  --no-upgrade             Run apt update and package install only, without apt upgrade.
+  --no-auto-updates        Do not enable unattended security upgrades.
+  --no-fail2ban            Do not install or configure Fail2Ban.
+  --reset-ufw              Reset existing UFW rules before adding SSH/HTTP/HTTPS rules.
+  -h, --help               Show this help.
 
 Environment variables:
-  SSH_PORT, TIMEZONE, MY_SSH_KEY, DO_UPGRADE, RESET_UFW, ENABLE_AUTO_UPDATES
+  SSH_PORT, TIMEZONE, MY_SSH_KEY, DO_UPGRADE, RESET_UFW,
+  ENABLE_AUTO_UPDATES, ENABLE_FAIL2BAN, SWAP_SIZE, JOURNAL_MAX_USE
 EOF
 }
 
@@ -89,12 +101,38 @@ parse_args() {
         MY_SSH_KEY="${1#*=}"
         shift
         ;;
+      --swap)
+        require_value "$1" "${2:-}"
+        SWAP_SIZE="$2"
+        shift 2
+        ;;
+      --swap=*)
+        SWAP_SIZE="${1#*=}"
+        shift
+        ;;
+      --no-swap)
+        SWAP_SIZE="0"
+        shift
+        ;;
+      --journal-max-size)
+        require_value "$1" "${2:-}"
+        JOURNAL_MAX_USE="$2"
+        shift 2
+        ;;
+      --journal-max-size=*)
+        JOURNAL_MAX_USE="${1#*=}"
+        shift
+        ;;
       --no-upgrade)
         DO_UPGRADE=0
         shift
         ;;
       --no-auto-updates)
         ENABLE_AUTO_UPDATES=0
+        shift
+        ;;
+      --no-fail2ban)
+        ENABLE_FAIL2BAN=0
         shift
         ;;
       --reset-ufw)
@@ -166,15 +204,20 @@ apt_install_packages() {
     ca-certificates
     curl
     wget
+    iproute2
     openssh-client
     openssh-server
+    systemd-timesyncd
     ufw
-    fail2ban
     sudo
     vim
     nano
     htop
   )
+
+  if [[ "$ENABLE_FAIL2BAN" == "1" ]]; then
+    packages+=(fail2ban python3-systemd)
+  fi
 
   if [[ "$ENABLE_AUTO_UPDATES" == "1" ]]; then
     packages+=(unattended-upgrades)
@@ -188,7 +231,111 @@ configure_timezone() {
   validate_timezone
   log "Setting timezone to ${TIMEZONE}"
   timedatectl set-timezone "$TIMEZONE"
-  timedatectl set-ntp true >/dev/null 2>&1 || true
+  systemctl enable --now systemd-timesyncd >/dev/null 2>&1 || true
+  timedatectl set-ntp true >/dev/null 2>&1 || warn "Could not enable NTP via timedatectl."
+}
+
+parse_swap_mb() {
+  local spec="$1"
+  if [[ "$spec" =~ ^([0-9]+)[Gg]$ ]]; then
+    echo $(( 10#${BASH_REMATCH[1]} * 1024 ))
+  elif [[ "$spec" =~ ^([0-9]+)[Mm]?$ ]]; then
+    echo $(( 10#${BASH_REMATCH[1]} ))
+  else
+    die "Invalid swap size '${spec}'. Use values like auto, 512M, 1G, 2G, or 0."
+  fi
+}
+
+configure_swap() {
+  local spec_lower="${SWAP_SIZE,,}"
+  if [[ "$spec_lower" == "0" || "$spec_lower" == "off" || "$spec_lower" == "none" ]]; then
+    SWAP_SUMMARY="disabled"
+    return 0
+  fi
+
+  if [[ -n "$(swapon --noheadings --raw 2>/dev/null || true)" ]]; then
+    log "Swap is already active; skipping swap creation"
+    SWAP_SUMMARY="existing swap kept"
+    return 0
+  fi
+
+  if [[ -e /swapfile ]]; then
+    warn "/swapfile already exists but is not active; skipping to avoid overwriting."
+    SWAP_SUMMARY="skipped (/swapfile exists)"
+    return 0
+  fi
+
+  local avail_mb
+  avail_mb="$(df -Pm / | awk 'NR==2 {print $4}')"
+  local swap_mb=0
+
+  if [[ "$spec_lower" == "auto" ]]; then
+    local mem_mb
+    mem_mb="$(awk '/^MemTotal:/ { printf "%d\n", $2 / 1024 }' /proc/meminfo)"
+    if (( mem_mb > 2048 )); then
+      log "System memory is ${mem_mb}MB (> 2GB); skipping automatic swap creation"
+      SWAP_SUMMARY="skipped (auto, RAM > 2GB)"
+      return 0
+    fi
+
+    if (( avail_mb >= 6144 )); then
+      swap_mb=2048
+    elif (( avail_mb >= 3072 )); then
+      swap_mb=1024
+    else
+      warn "Not enough free disk space on / (${avail_mb}MB) for automatic swap; skipping."
+      SWAP_SUMMARY="skipped (low disk space)"
+      return 0
+    fi
+  else
+    swap_mb="$(parse_swap_mb "$SWAP_SIZE")"
+    if (( swap_mb <= 0 )); then
+      SWAP_SUMMARY="disabled"
+      return 0
+    fi
+    if (( avail_mb < swap_mb + 1024 )); then
+      warn "Not enough free disk space on / (${avail_mb}MB) for ${swap_mb}MB swap; skipping."
+      SWAP_SUMMARY="skipped (low disk space)"
+      return 0
+    fi
+  fi
+
+  log "Creating ${swap_mb}MB swap file at /swapfile"
+  if ! fallocate -l "${swap_mb}M" /swapfile 2>/dev/null; then
+    rm -f /swapfile
+    dd if=/dev/zero of=/swapfile bs=1M count="$swap_mb" status=none
+  fi
+  chmod 0600 /swapfile
+  mkswap /swapfile >/dev/null
+  swapon /swapfile
+
+  if ! grep -Eq '^[[:space:]]*/swapfile[[:space:]]' /etc/fstab; then
+    printf '%s\n' '/swapfile none swap sw 0 0' >> /etc/fstab
+  fi
+
+  install -d -m 0755 /etc/sysctl.d
+  cat > /etc/sysctl.d/99-vps-init-swap.conf <<'EOF'
+vm.swappiness = 10
+EOF
+  sysctl -w vm.swappiness=10 >/dev/null 2>&1 || true
+  SWAP_SUMMARY="${swap_mb}MB at /swapfile (swappiness=10)"
+}
+
+configure_journald() {
+  local size_lower="${JOURNAL_MAX_USE,,}"
+  if [[ "$size_lower" == "0" || "$size_lower" == "off" || "$size_lower" == "none" ]]; then
+    JOURNAL_SUMMARY="disabled"
+    return 0
+  fi
+
+  log "Limiting systemd-journald disk usage to ${JOURNAL_MAX_USE}"
+  install -d -m 0755 /etc/systemd/journald.conf.d
+  cat > /etc/systemd/journald.conf.d/99-vps-init.conf <<EOF
+[Journal]
+SystemMaxUse=${JOURNAL_MAX_USE}
+EOF
+  systemctl restart systemd-journald >/dev/null 2>&1 || true
+  JOURNAL_SUMMARY="SystemMaxUse=${JOURNAL_MAX_USE}"
 }
 
 validate_ssh_key() {
@@ -282,6 +429,35 @@ ensure_sshd_include() {
   fi
 }
 
+strip_unmanaged_sshd_ports() {
+  local file="$1"
+  [[ -f "$file" ]] || return 0
+
+  if ! awk '
+    /^# BEGIN vps-init-managed$/ { in_block = 1; next }
+    /^# END vps-init-managed$/ { in_block = 0; next }
+    !in_block && /^[[:space:]]*[Pp][Oo][Rr][Tt][[:space:]]+/ { found = 1; exit 0 }
+    END { exit(found ? 0 : 1) }
+  ' "$file"; then
+    return 0
+  fi
+
+  backup_file "$file"
+  local tmp_config
+  tmp_config="$(mktemp)"
+  awk '
+    /^# BEGIN vps-init-managed$/ { in_block = 1; print; next }
+    /^# END vps-init-managed$/ { in_block = 0; print; next }
+    !in_block && /^[[:space:]]*[Pp][Oo][Rr][Tt][[:space:]]+/ {
+      print "# disabled by vps-init: " $0
+      next
+    }
+    { print }
+  ' "$file" > "$tmp_config"
+  install -m 0644 -o root -g root "$tmp_config" "$file"
+  rm -f "$tmp_config"
+}
+
 render_sshd_settings() {
   cat <<EOF
 Port ${SSH_PORT}
@@ -334,32 +510,48 @@ sshd_effective_value() {
   '
 }
 
+sshd_effective_ports() {
+  local sshd_bin="$1"
+  local sshd_config="$2"
+
+  "$sshd_bin" -T -f "$sshd_config" | awk '$1 == "port" { print $2 }' | sort -u
+}
+
 sshd_dropin_is_effective() {
   local sshd_bin="$1"
   local sshd_config="$2"
-  local effective_port
+  local effective_ports
   local effective_password
   local effective_kbd
 
-  effective_port="$(sshd_effective_value port "$sshd_bin" "$sshd_config" || true)"
+  effective_ports="$(sshd_effective_ports "$sshd_bin" "$sshd_config" || true)"
   effective_password="$(sshd_effective_value passwordauthentication "$sshd_bin" "$sshd_config" || true)"
   effective_kbd="$(sshd_effective_value kbdinteractiveauthentication "$sshd_bin" "$sshd_config" || true)"
 
-  [[ "$effective_port" == "$SSH_PORT" && "$effective_password" == "no" && "$effective_kbd" == "no" ]]
+  [[ "$effective_ports" == "$SSH_PORT" && "$effective_password" == "no" && "$effective_kbd" == "no" ]]
 }
 
 configure_sshd() {
   local sshd_config="/etc/ssh/sshd_config"
   local dropin="/etc/ssh/sshd_config.d/00-vps-init.conf"
   local sshd_bin
+  local extra_conf
 
   log "Configuring OpenSSH"
   ensure_sshd_include
+  strip_unmanaged_sshd_ports "$sshd_config"
+  shopt -s nullglob
+  for extra_conf in /etc/ssh/sshd_config.d/*.conf; do
+    [[ "$extra_conf" == "$dropin" ]] && continue
+    strip_unmanaged_sshd_ports "$extra_conf"
+  done
+  shopt -u nullglob
+
   backup_file "$dropin"
 
   {
     cat <<'EOF'
-# Managed by debian12-vps-init-optimized.sh
+# Managed by default.sh
 EOF
     render_sshd_settings
   } > "$dropin"
@@ -384,6 +576,31 @@ EOF
   fi
 }
 
+verify_ssh_listening() {
+  if ! command -v ss >/dev/null 2>&1; then
+    warn "ss command not available; skipping SSH listening port verification."
+    return 0
+  fi
+
+  local attempt
+  for attempt in 1 2 3 4 5; do
+    if ss -tlnH | awk '{print $4}' | grep -Eq "(^|:)${SSH_PORT}$"; then
+      log "Verified SSH is listening on port ${SSH_PORT}"
+      return 0
+    fi
+    sleep 0.5
+  done
+
+  die "SSH does not appear to be listening on port ${SSH_PORT}; aborting before enabling UFW to prevent lockout."
+}
+
+restart_ssh() {
+  log "Enabling and reloading SSH service"
+  systemctl enable ssh >/dev/null 2>&1 || true
+  systemctl reload ssh || systemctl restart ssh
+  verify_ssh_listening
+}
+
 configure_ufw() {
   log "Configuring UFW firewall"
 
@@ -400,13 +617,9 @@ configure_ufw() {
   ufw --force enable
 }
 
-restart_ssh() {
-  log "Enabling and reloading SSH service"
-  systemctl enable ssh >/dev/null 2>&1 || true
-  systemctl reload ssh || systemctl restart ssh
-}
-
 configure_fail2ban() {
+  [[ "$ENABLE_FAIL2BAN" == "1" ]] || return 0
+
   log "Configuring Fail2Ban for SSH"
   install -d -m 0755 /etc/fail2ban/jail.d
 
@@ -434,6 +647,11 @@ cleanup_packages() {
 }
 
 print_summary() {
+  local fail2ban_status="disabled"
+  if [[ "$ENABLE_FAIL2BAN" == "1" ]]; then
+    fail2ban_status="enabled for sshd with systemd backend"
+  fi
+
   cat <<EOF
 
 ${GREEN}VPS initialization complete.${NC}
@@ -441,9 +659,11 @@ ${GREEN}VPS initialization complete.${NC}
 Summary:
   SSH port:        ${SSH_PORT}
   SSH login:       root key login enabled, password login disabled
-  Timezone:        ${TIMEZONE}
+  Timezone:        ${TIMEZONE} (NTP via systemd-timesyncd)
+  Swap:            ${SWAP_SUMMARY}
+  Journald:        ${JOURNAL_SUMMARY}
   Firewall:        UFW enabled; allowed ${SSH_PORT}/tcp, 80/tcp, 443/tcp
-  Fail2Ban:        enabled for sshd with systemd backend
+  Fail2Ban:        ${fail2ban_status}
   TCP BBR:         configured via /etc/sysctl.d/99-vps-init-bbr.conf
   Auto updates:    ${ENABLE_AUTO_UPDATES}
 
@@ -464,12 +684,14 @@ main() {
 
   apt_install_packages
   configure_timezone
+  configure_swap
+  configure_journald
   install_root_ssh_key
   configure_auto_updates
   configure_bbr
   configure_sshd
-  configure_ufw
   restart_ssh
+  configure_ufw
   configure_fail2ban
   cleanup_packages
   print_summary
